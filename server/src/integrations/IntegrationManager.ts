@@ -16,6 +16,8 @@ export class IntegrationManager {
   private deviceState: DeviceStateService | null = null;
   private subscriptionManager: SubscriptionManager | null = null;
   private watchInterval: NodeJS.Timeout | null = null;
+  private pendingCheck: Promise<void> | null = null;
+  private stopped = false;
   private currentIntegrationConfigs: Map<string, any> = new Map();
   private deviceStateManager: AbstractDeviceStateManager | null = null;
 
@@ -26,26 +28,12 @@ export class IntegrationManager {
     this.deviceStateManager = deviceStateManager;
     this.deviceState = deviceState;
     this.subscriptionManager = subscriptionManager;
+    this.stopped = false;
 
     console.log('[IntegrationManager] Initializing...');
 
-    try {
-      // Load all enabled MQTT integrations from device state manager
-      const mqttIntegrations = await this.deviceStateManager.getAllEnabledMqttIntegrations();
-
-      console.log(`[IntegrationManager] Found ${mqttIntegrations.length} enabled MQTT integrations`);
-
-      // Initialize each MQTT integration
-      for (const { userId, config } of mqttIntegrations) {
-        await this.loadMqttIntegration(userId, config);
-      }
-
-      console.log('[IntegrationManager] Initialization complete');
-
-      this.startWatching();
-    } catch (error) {
-      console.error('[IntegrationManager] Failed to initialize:', error);
-    }
+    await this.checkForChanges();
+    if (!this.stopped) this.startWatching();
   }
 
   private startWatching(): void {
@@ -60,11 +48,21 @@ export class IntegrationManager {
     console.log('[IntegrationManager] Started watching for integration changes (polling every 10s)');
   }
 
-  private async checkForChanges(): Promise<void> {
+  // Share one pass across startup and timer ticks, even when setup exceeds 10s.
+  private checkForChanges(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (!this.pendingCheck) {
+      this.pendingCheck = this.reconcile().finally(() => { this.pendingCheck = null; });
+    }
+    return this.pendingCheck;
+  }
+
+  private async reconcile(): Promise<void> {
     if (!this.deviceStateManager) return;
 
     try {
       const mqttIntegrations = await this.deviceStateManager.getAllEnabledMqttIntegrations();
+      if (this.stopped) return;
 
       const newConfigs = new Map<string, any>();
       const enabledUserIds = new Set<string>();
@@ -91,23 +89,19 @@ export class IntegrationManager {
       }
 
       for (const [key, data] of newConfigs) {
+        if (this.stopped) return;
         const { userId, config } = data;
         const existing = this.integrations.get(key);
 
-        if (!existing) {
-          console.log(`[IntegrationManager] New integration ${key} detected, loading...`);
-          await this.loadMqttIntegration(userId, config);
-          this.currentIntegrationConfigs.set(key, config);
-        } else {
-          const oldConfig = this.currentIntegrationConfigs.get(key);
-          if (JSON.stringify(oldConfig) !== JSON.stringify(config)) {
-            console.log(`[IntegrationManager] Integration ${key} config changed, reloading...`);
-            await existing.shutdown();
-            this.integrations.delete(key);
-            await this.loadMqttIntegration(userId, config);
-            this.currentIntegrationConfigs.set(key, config);
-          }
+        if (existing) {
+          const previous = this.currentIntegrationConfigs.get(key);
+          if (JSON.stringify(previous) === JSON.stringify(config)) continue;
+          console.log(`[IntegrationManager] Integration ${key} config changed, reloading...`);
+          await existing.shutdown();
+          this.integrations.delete(key);
+          this.currentIntegrationConfigs.delete(key);
         }
+        if (!this.stopped) await this.loadMqttIntegration(userId, config);
       }
     } catch (error) {
       console.error('[IntegrationManager] Error checking for integration changes:', error);
@@ -131,6 +125,7 @@ export class IntegrationManager {
 
       const key = `mqtt:${userId}`;
       this.integrations.set(key, integration);
+      this.currentIntegrationConfigs.set(key, config);
 
       console.log(`[IntegrationManager] Loaded MQTT integration for user ${userId}`);
     } catch (error) {
@@ -240,12 +235,15 @@ export class IntegrationManager {
    */
   async shutdown(): Promise<void> {
     console.log('[IntegrationManager] Shutting down all integrations...');
+    this.stopped = true;
 
     if (this.watchInterval) {
       clearInterval(this.watchInterval);
       this.watchInterval = null;
     }
 
+    // Include clients that finished connecting while shutdown was requested.
+    await this.pendingCheck;
     const promises = Array.from(this.integrations.values()).map(async (integration) => {
       try {
         await integration.shutdown();

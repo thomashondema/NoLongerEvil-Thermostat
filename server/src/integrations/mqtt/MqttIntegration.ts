@@ -89,6 +89,10 @@ export class MqttIntegration extends BaseIntegration {
       console.log(`[MQTT:${this.userId}] Integration initialized successfully`);
     } catch (error) {
       console.error(`[MQTT:${this.userId}] Failed to initialize:`, error);
+      // The manager will retry setup. Never leave MQTT.js retrying in parallel.
+      const failed = this.client;
+      this.client = null;
+      if (failed) await failed.endAsync(true);
       throw error;
     }
   }
@@ -234,16 +238,20 @@ export class MqttIntegration extends BaseIntegration {
         retain: true,
       };
 
-      this.client = mqtt.connect(this.config.brokerUrl!, options);
+      const client = mqtt.connect(this.config.brokerUrl!, options);
+      this.client = client;
+      const closed = () => reject(new Error('MQTT closed before CONNACK'));
+      client.once('close', closed);
 
-      this.client.on('connect', () => {
+      client.on('connect', () => {
+        client.off('close', closed);
         console.log(`[MQTT:${this.userId}] Connected to broker ${this.config.brokerUrl}`);
         resolve();
       });
 
-      this.client.on('error', (error) => {
+      client.on('error', (error) => {
         console.error(`[MQTT:${this.userId}] Connection error:`, error);
-        if (!this.client!.connected) {
+        if (!client.connected) {
           reject(error);
         }
       });
@@ -814,21 +822,29 @@ export class MqttIntegration extends BaseIntegration {
       this.deviceWatchInterval = null;
     }
 
-    if (this.client) {
-      for (const serial of this.userDeviceSerials) {
-        await this.publishAvailability(serial, 'offline');
-      }
-
-      await new Promise<void>((resolve) => {
-        this.client!.end(false, {}, () => {
-          console.log(`[MQTT:${this.userId}] Disconnected from broker`);
-          resolve();
-        });
-      });
-
-      this.client = null;
-    }
-
     this.isReady = false;
+    const client = this.client;
+    if (!client) return;
+
+    // Offline QoS 1 publishes wait for a reconnect. Bound the wait for PUBACK
+    // in case the broker goes away during a graceful shutdown.
+    let timer: NodeJS.Timeout | undefined;
+    let force = !client.connected;
+    try {
+      if (!force && this.userDeviceSerials.size) {
+        const deadline = new Promise<void>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Offline publish timed out')), 2000);
+        });
+        const offline = Array.from(this.userDeviceSerials, serial => this.publishAvailability(serial, 'offline'));
+        await Promise.race([Promise.all(offline), deadline]);
+      }
+    } catch (error) {
+      force = true;
+      console.warn('[MQTT] Offline notification failed', error);
+    } finally {
+      clearTimeout(timer);
+      this.client = null;
+      await client.endAsync(force || !client.connected);
+    }
   }
 }
