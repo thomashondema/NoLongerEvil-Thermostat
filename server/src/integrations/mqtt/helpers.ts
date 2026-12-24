@@ -331,8 +331,9 @@ export async function nestPresetToHA(
       return 'away';
     }
 
-    const isEco = await isEcoActive(serial, deviceState);
-    if (isEco) {
+    // The energy-saving leaf has its own binary sensor and can light up at home.
+    const device = await deviceState.get(serial, `device.${serial}`);
+    if (device?.value?.eco?.mode === 'manual-eco') {
       return 'eco';
     }
 

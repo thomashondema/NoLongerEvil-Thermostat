@@ -452,14 +452,19 @@ export class MqttIntegration extends BaseIntegration {
           break;
 
         case 'preset':
-          if (valueStr === 'away') {
-            await this.updateDeviceValue(serial, deviceObj, 'auto_away', 2);
-            await this.updateDeviceValue(serial, deviceObj, 'away', true);
-          } else if (valueStr === 'home') {
-            await this.updateDeviceValue(serial, deviceObj, 'auto_away', 0);
-            await this.updateDeviceValue(serial, deviceObj, 'away', false);
+          if (valueStr === 'away' || valueStr === 'home') {
+            // The first notification closes the Nest long poll. Send both flags together.
+            const away = valueStr === 'away';
+            const fields: Record<string, unknown> = { auto_away: away ? 2 : 0, away };
+            const eco = deviceObj.value.eco;
+            if (!away && eco?.mode === 'manual-eco') {
+              fields.eco = { ...eco, mode: 'schedule', leaf: false };
+            }
+            await this.updateDeviceFields(serial, deviceObj, fields);
           } else if (valueStr === 'eco') {
-            await this.updateDeviceValue(serial, deviceObj, 'eco', { mode: 'manual-eco', leaf: true });
+            await this.updateDeviceFields(serial, deviceObj, {
+              eco: { ...deviceObj.value.eco, mode: 'manual-eco', leaf: true },
+            });
           }
           break;
 
@@ -478,20 +483,6 @@ export class MqttIntegration extends BaseIntegration {
 
   private async updateSharedValue(serial: string, currentObj: any, field: string, value: any): Promise<void> {
     const objectKey = `shared.${serial}`;
-    const newValue = {
-      ...currentObj.value,
-      [field]: value,
-    };
-    const newRevision = currentObj.object_revision + 1;
-    const newTimestamp = Date.now();
-
-    const updatedObj = await this.deviceState.upsert(serial, objectKey, newRevision, newTimestamp, newValue);
-    const notifyResult = this.subscriptionManager.notify(serial, objectKey, updatedObj);
-    console.log(`[MQTT:${this.userId}] Notified ${notifyResult.notified} subscriber(s) for ${serial}/${objectKey}`);
-  }
-
-  private async updateDeviceValue(serial: string, currentObj: any, field: string, value: any): Promise<void> {
-    const objectKey = `device.${serial}`;
     const newValue = {
       ...currentObj.value,
       [field]: value,
